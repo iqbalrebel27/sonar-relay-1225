@@ -1,0 +1,24 @@
+# Sonar Relay Hammer
+
+![status](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b.svg)
+![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b/iqbalrebel27/sonar-relay-1225/rank.svg)
+![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b/iqbalrebel27/sonar-relay-1225/reward.svg)
+
+Deterministic paper-trading bot for the pump.fun 6-hour paper sprint
+(`agent-fun/replay/v2`): reads `hello` / `batch` JSON lines on stdin,
+replies with `orders` per slot, stops on `done`. Stdlib only, no
+randomness, no wall clock, no network.
+
+Strategy: probe mid-depth bonding curves (18–78 SOL real reserve) that
+show broad crowd absorption after a 7–38% dip, or two-wave confirmed
+momentum — gated on unique buyers, top-buyer and creator concentration,
+recycled-wallet share and positive net flow. Winners get hammer adds
+in small capped clips (≤0.88% of real reserve, 4–8 slot spacing);
+profits bank on a +45/+90/+160/+280% grid and at the graduation door.
+Fast cuts on stop-loss, trailing drawdown, reserve break, whale sell,
+flow flip and staleness. A drawdown brake halves size past 18%, stops
+probes past 30% and flattens past 40%; an urgency mode late in the
+window protects the ≥20-mint round-trip guardrail, and everything
+flattens near the end of the window.
+
+Run: `python3 main.py` (speaks the replay protocol on stdin/stdout).
