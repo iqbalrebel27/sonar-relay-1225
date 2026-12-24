@@ -16,9 +16,14 @@ recycled-wallet share and positive net flow. Winners get hammer adds
 in small capped clips (≤0.88% of real reserve, 4–8 slot spacing);
 profits bank on a +45/+90/+160/+280% grid and at the graduation door.
 Fast cuts on stop-loss, trailing drawdown, reserve break, whale sell,
-flow flip and staleness. A drawdown brake halves size past 18%, stops
-probes past 30% and flattens past 40%; an urgency mode late in the
-window protects the ≥20-mint round-trip guardrail, and everything
-flattens near the end of the window.
+flow flip and staleness (non-winners are cut by 1,400–3,000 slots so
+slots never lock for hours). A drawdown brake halves size past 18%,
+stops probes past 30% and flattens past 40%. Round trips follow a
+time-based pace quota — a linear curve to 34 distinct mints by 95% of
+the window; falling >20% behind escalates staged urgency: a looser
+gate (≥6 buyers, top ≤35%, 6–85 SOL reserve, non-negative net flow),
+small 0.03–0.08 SOL pace probes on the most active mints with fast
++10%/−9%/240–400-slot exits, and rotation of stale non-winner slots.
+Everything flattens near the end of the window.
 
 Run: `python3 main.py` (speaks the replay protocol on stdin/stdout).

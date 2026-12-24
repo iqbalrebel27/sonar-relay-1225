@@ -9,8 +9,12 @@ Idea: relay-style probing of mid-depth bonding curves that show broad
 crowd absorption after a dip (or two-wave momentum), then hammer adds
 into winners in small capped clips, bank on a profit grid and at the
 graduation door, and cut fast on reserve / flow / whale breaks.
-Guardrails (round trips on many mints, drawdown) get an urgency mode
-and a drawdown brake.
+Guardrails (round trips on many mints, drawdown) get a time-based
+pace quota: distinct round trips must track a linear curve to 34 by
+95% of the window, and falling >20% behind escalates staged urgency
+(looser gate, small 0.03-0.08 SOL fast-exit pace probes on the most
+active mints, slot rotation of stale non-winners) instead of waiting
+for the last half of the window.  A drawdown brake caps the downside.
 """
 import json
 import sys
@@ -22,6 +26,9 @@ MIN_RT_BUY = 11_000_000        # > 0.01 SOL round-trip floor
 MAX_ORDERS = 16
 MAX_POSITIONS = 5
 MAX_PENDING_ADDS = 5
+TARGET_RT = 34                 # pace quota: distinct round trips by ~95%
+PACE_START = 0.02              # curve starts after a short warm-up
+PACE_END = 0.95                # ... and reaches TARGET_RT here
 
 
 def num(v, default=0):
@@ -134,9 +141,10 @@ class Mint:
 class Position:
     __slots__ = ("mint", "entry_slot", "peak_price", "banked", "door_banked",
                  "adds", "last_add_slot", "flip_count", "last_flip_slot",
-                 "peak_real", "probe_size")
+                 "peak_real", "probe_size", "urgency_probe", "exit_timeout")
 
-    def __init__(self, mint, slot, price, real, probe_size):
+    def __init__(self, mint, slot, price, real, probe_size,
+                 urgency_probe=False, exit_timeout=320):
         self.mint = mint
         self.entry_slot = slot
         self.peak_price = price
@@ -148,6 +156,9 @@ class Position:
         self.last_flip_slot = -10 ** 9
         self.peak_real = real
         self.probe_size = probe_size
+        # small pace-quota probe: fast +10%/-9%/timeout exit (see decide)
+        self.urgency_probe = urgency_probe
+        self.exit_timeout = exit_timeout
 
 
 class Bot:
@@ -171,6 +182,7 @@ class Bot:
         self.last_slot = 0
         self.active = set()       # mints seen recently (candidate scan set)
         self.cooldown = {}        # mint -> slot; rejected-order retry brake
+        self.pace_latched = False  # urgency stays on until back on curve
 
     # ---------- helpers ----------
     def mint(self, name, slot):
@@ -272,7 +284,13 @@ class Bot:
                 m = self.mints.get(name)
                 self.positions[name] = Position(
                     name, slot, m.price if m else 0.0,
-                    m.real if m else 0, quote)
+                    m.real if m else 0, quote,
+                    bool(pend and pend.get("urgency_probe")),
+                    num(pend.get("exit_timeout"), 320) if pend else 320)
+            elif pend and pend.get("urgency_probe"):
+                self.positions[name].urgency_probe = True
+                self.positions[name].exit_timeout = \
+                    num(pend.get("exit_timeout"), 320)
         elif f.get("side") == "sell":
             if self.rt_buys.get(name, 0) >= 10_000_000:
                 self.rt_done.add(name)
@@ -320,7 +338,7 @@ class Bot:
         if slot % 50 == 0:
             self.active = {n for n in self.active
                            if n in self.account_pos
-                           or slot - self.mints[n].last_slot <= 500}
+                           or slot - self.mints[n].last_slot <= 1500}
             pass
 
         eq = self.equity()
@@ -335,9 +353,45 @@ class Bot:
             self.flatten_until = slot + 4000
         flattening = prog >= 0.97 or slot <= self.flatten_until
 
+        # Pace quota: distinct round trips must track a linear curve to
+        # TARGET_RT by PACE_END of the window.  rt_done counts only mints
+        # whose filled buy was >= 0.01 SOL and that later filled a sell
+        # (tracked in ingest_fill); open mints not yet round-tripped count
+        # as in-flight.  Falling >20% behind the curve escalates urgency
+        # in stages instead of waiting for the last half of the window
+        # (the failure mode that left only 14 mints in a sparse 6h).
         rt_count = len(self.rt_done)
-        urgency = prog >= 0.55 and rt_count < 26
-        hard_urgency = prog >= 0.80 and rt_count < 20
+        open_new = {n for n in self.account_pos if n not in self.rt_done}
+        open_new |= {p["mint"] for p in self.pending_buys()
+                     if p["mint"] not in self.rt_done}
+        pace_frac = (prog - PACE_START) / (PACE_END - PACE_START)
+        expected_rt = TARGET_RT * min(max(pace_frac, 0.0), 1.0)
+        pace_have = rt_count + len(open_new)
+        urgency_level = 0
+        if expected_rt >= 2.0 and pace_have < 0.80 * expected_rt:
+            urgency_level = 1
+            if pace_have < 0.60 * expected_rt:
+                urgency_level = 2
+            if pace_have < 0.45 * expected_rt:
+                urgency_level = 3
+        if prog >= 0.80 and rt_count < 24:
+            urgency_level = max(urgency_level, 2)
+        if prog >= 0.88 and rt_count < 22:
+            urgency_level = 3
+        # hysteresis: once >20% behind, stay urgent until pace_have is
+        # back on the curve itself, not merely above the 80% trigger
+        # (otherwise the bot trails at 80% of target all window)
+        if urgency_level >= 1:
+            self.pace_latched = True
+        elif self.pace_latched and pace_have < expected_rt:
+            urgency_level = 1
+        else:
+            self.pace_latched = False
+        urgency = urgency_level >= 1
+        hard_urgency = urgency_level >= 3
+        slots_full = len(set(self.account_pos) |
+                         {p["mint"] for p in self.pending_buys()}) \
+            >= MAX_POSITIONS
 
         # ----- sells first -----
         for name in sorted(self.account_pos):
@@ -372,6 +426,15 @@ class Bot:
                 sell_frac = 1.0
             elif slot - m.whale_slot <= 3:
                 sell_frac = 1.0
+            elif pos.urgency_probe and pnl_pct >= 0.35:
+                # genuine winner: bank a slice (completes the round trip),
+                # promote to a normal position for hammer/bank treatment
+                pos.urgency_probe = False
+                pos.banked.add(0.35)
+                sell_frac = 0.30
+            elif pos.urgency_probe and (pnl_pct >= 0.10 or pnl_pct <= -0.09
+                                        or held >= pos.exit_timeout):
+                sell_frac = 1.0        # fast pace-probe exit, frees the slot
             elif pnl_pct <= -0.16:
                 sell_frac = 1.0
             elif peak_pct >= 0.70 and pos.peak_price > 0 and \
@@ -379,10 +442,14 @@ class Bot:
                 sell_frac = 1.0
             elif pos.peak_real > 0 and m.real < 0.80 * pos.peak_real and held > 20:
                 sell_frac = 1.0
-            elif held >= 2600 and peak_pct < 0.25:
+            elif held >= 1400 and peak_pct < 0.25:
+                sell_frac = 1.0        # stale cut: do not lock a slot for hours
+            elif held >= 2000 and pnl_pct < 0.60:
                 sell_frac = 1.0
-            elif hard_urgency and held >= 700 and pnl_pct < 0.60:
-                sell_frac = 1.0        # recycle slots to bank round trips
+            elif held >= 3000 and pnl_pct < 1.50:
+                sell_frac = 1.0        # only a big winner may sit longer
+            elif urgency and slots_full and held > 900 and pnl_pct < 0.15:
+                sell_frac = 1.0        # slot rotation for pace probes
             else:
                 # flow-flip: two negative readings spaced apart
                 if m.net_flow(slot, 180) < 0 and pnl_pct < 0.20 and held > 120:
@@ -413,7 +480,9 @@ class Bot:
                 self.pending[cid] = {"mint": name, "side": "sell", "slot": slot,
                                      "cost_share": cost_share}
 
-        if flattening or prog >= 0.93:
+        # pace probes may still open until 94.5%: their 240-400 slot
+        # timeout exits complete well before the 97% flatten
+        if flattening or prog >= 0.945 or (prog >= 0.93 and not urgency):
             return orders[:MAX_ORDERS]
 
         # ----- hammer adds into winners -----
@@ -424,11 +493,15 @@ class Bot:
         for name in sorted(self.account_pos):
             if len(orders) >= MAX_ORDERS or pending_adds >= MAX_PENDING_ADDS:
                 break
+            if prog >= 0.93:
+                break                  # late window: sells + pace probes only
             token, cost = self.account_pos[name]
             m = self.mints.get(name)
             pos = self.positions.get(name)
             if m is None or pos is None or m.completed or m.price <= 0:
                 continue
+            if pos.urgency_probe:
+                continue               # pace probes exit fast, never hammered
             if self.pending_for(name, "sell"):
                 continue
             spacing = 4 + (pos.adds % 5)          # 4..8 slots between clips
@@ -440,7 +513,7 @@ class Bot:
             winning = pnl_pct >= 0.12 and flow > 0
             absorbed = (-0.10 <= pnl_pct < 0.12 and flow > 0
                         and m.peak_price > 0 and m.price <= 0.90 * m.peak_price
-                        and pos.adds < 3)
+                        and pos.adds < 3 and urgency_level < 2)
             if not (winning or absorbed):
                 continue
             if m.real >= 74 * SOL or slot - m.whale_slot <= 6:
@@ -473,8 +546,15 @@ class Bot:
             return orders[:MAX_ORDERS]
         if slot <= self.flatten_until:
             return orders[:MAX_ORDERS]
-        if slot % 6 != 0:
+        if slot % (2 if urgency else 6) != 0:
             return orders[:MAX_ORDERS]
+        # last-resort tier when badly behind (or still >25% behind after
+        # half the window despite urgency, i.e. candidate supply is the
+        # bottleneck): tiny probes, the guardrail is worth more than a
+        # few hundredths of a SOL
+        hard_tier = (hard_urgency and prog >= 0.65) or (
+            prog >= 0.50 and expected_rt > 0
+            and pace_have < 0.75 * expected_rt)
         candidates = []
         for name in sorted(self.active):
             m = self.mints[name]
@@ -484,58 +564,105 @@ class Bot:
                 continue
             if slot < self.cooldown.get(name, -1):
                 continue
-            if slot - m.last_slot > 400:
+            if slot - m.last_slot > (900 if urgency else 400):
                 continue
-            lo, hi = (8 * SOL, 80 * SOL) if urgency else (18 * SOL, 78 * SOL)
+            if hard_tier:
+                lo, hi = 4 * SOL, 85 * SOL
+            elif urgency:
+                lo, hi = 6 * SOL, 85 * SOL
+            else:
+                lo, hi = 18 * SOL, 78 * SOL
             if not (lo <= m.real <= hi):
                 continue
             if slot - m.whale_slot <= 30:
                 continue
             exited = self.exited.get(name)
             if exited is not None:
-                # second wave only after a profitable exit + fresh dip
-                if exited[1] <= 0 or slot - exited[0] < 120:
-                    continue
+                if name in self.rt_done:
+                    # second wave only after a profitable exit + fresh dip
+                    if exited[1] <= 0 or slot - exited[0] < 120:
+                        continue
+                elif slot - exited[0] < 60:
+                    continue           # round trip never completed: retry
             uniq, buyers, buy_total, top_share, creator_share, net180 = \
                 m.window_stats(slot, 600)
             net180 = m.net_flow(slot, 180)
-            min_uniq = 7 if urgency else 12
+            min_uniq = 5 if hard_tier else (6 if urgency else 12)
             if uniq < min_uniq or buy_total <= 0:
                 continue
-            if top_share > (0.35 if urgency else 0.24):
+            if top_share > (0.45 if hard_tier else
+                            0.35 if urgency else 0.24):
                 continue
-            if creator_share > (0.30 if urgency else 0.18):
+            if creator_share > (0.45 if hard_tier else
+                                0.30 if urgency else 0.18):
                 continue
             recycled_vol = sum(v for u, v in buyers.items()
                                if len(self.user_mints.get(u, ())) >= 4)
-            if recycled_vol / buy_total > (0.70 if urgency else 0.55):
+            recycled_share = recycled_vol / buy_total
+            if recycled_share > (0.85 if hard_tier else
+                                 0.75 if urgency else 0.55):
                 continue
-            if net180 <= 0:
+            if hard_tier:
+                if net180 < -SOL // 2:
+                    continue
+            elif urgency:
+                if net180 < 0:
+                    continue
+            elif net180 <= 0:
                 continue
             dip = 1.0 - m.price / m.peak_price if m.peak_price > 0 else 0.0
-            dip_lo, dip_hi = (0.03, 0.50) if urgency else (0.07, 0.38)
-            absorbed = dip_lo <= dip <= dip_hi
+            absorbed = 0.07 <= dip <= 0.38
             r90 = m.reserve_ago(slot, 90)
             r180 = m.reserve_ago(slot, 180)
             momentum = (r90 is not None and r180 is not None
                         and m.real > r90 > r180
                         and m.net_flow(slot, 90) > m.net_flow(slot, 90, 90) > 0)
-            if not (absorbed or momentum or (urgency and net180 > 0)):
+            # a candidate passing the strict gate keeps full normal
+            # treatment even during urgency; only loose-gate candidates
+            # become small fast-exit pace probes
+            passes_normal = (18 * SOL <= m.real <= 78 * SOL and uniq >= 12
+                             and top_share <= 0.24 and creator_share <= 0.18
+                             and recycled_share <= 0.55 and net180 > 0
+                             and (absorbed or momentum))
+            if not passes_normal and not urgency:
                 continue
             score = (net180 / m.real) * 100 + uniq * 0.15 \
                 + (6.0 if momentum else 0.0) + (4.0 if absorbed else 0.0) \
                 - top_share * 8.0
-            candidates.append((-score, name))
+            if urgency and not passes_normal:
+                # pace probes go to the most active mints first
+                score += uniq * 0.20 + (buy_total / m.real) * 50.0
+            if passes_normal:
+                score += 20.0
+            candidates.append((-score, name, not passes_normal))
         candidates.sort()
-        for _neg, name in candidates:
+        pace_opened = 0
+        pace_cap = 3 if urgency_level >= 2 else 2
+        exit_timeout = (240 if urgency_level >= 3 else
+                        320 if urgency_level == 2 else 400)
+        for _neg, name, is_pace in candidates:
             if len(orders) >= MAX_ORDERS or open_count >= MAX_POSITIONS:
                 break
+            if is_pace and pace_opened >= pace_cap:
+                continue
             m = self.mints[name]
-            base = (0.35 + 0.45 * min(1.0, m.real / (78 * SOL))) * SOL
-            size = int(min(base * earn * size_scale, 0.0088 * m.real,
-                           0.92 * eq - total_exposure, self.cash * 0.95))
-            if urgency:
-                size = int(min(size, 0.30 * SOL))
+            if is_pace:
+                base = (0.04 if urgency_level >= 3 else
+                        0.05 if urgency_level == 2 else 0.06) * SOL
+                if m.real < 6 * SOL:
+                    base = 0.03 * SOL  # hard-tier mint: smallest probe
+                size = int(min(base * size_scale, 0.0088 * m.real,
+                               0.92 * eq - total_exposure,
+                               self.cash * 0.95))
+                # 0.03-0.08 SOL band, but never below the RT floor if
+                # the reserve cap still allows a qualifying buy
+                if size < 30_000_000:
+                    size = int(min(30_000_000, 0.0088 * m.real,
+                                   self.cash * 0.95))
+            else:
+                base = (0.35 + 0.45 * min(1.0, m.real / (78 * SOL))) * SOL
+                size = int(min(base * earn * size_scale, 0.0088 * m.real,
+                               0.92 * eq - total_exposure, self.cash * 0.95))
             if size < MIN_RT_BUY:
                 continue
             cid = self.order_id()
@@ -543,9 +670,16 @@ class Bot:
                            "quote_lamports": str(size),
                            "max_slippage_bps": 1000})
             self.pending[cid] = {"mint": name, "side": "buy", "slot": slot,
-                                 "add": False}
+                                 "add": False, "urgency_probe": is_pace,
+                                 "exit_timeout": exit_timeout}
             if name not in self.positions:
-                self.positions[name] = Position(name, slot, m.price, m.real, size)
+                self.positions[name] = Position(
+                    name, slot, m.price, m.real, size, is_pace, exit_timeout)
+            elif is_pace:
+                self.positions[name].urgency_probe = True
+                self.positions[name].exit_timeout = exit_timeout
+            if is_pace:
+                pace_opened += 1
             open_count += 1
             total_exposure += size
         return orders[:MAX_ORDERS]
