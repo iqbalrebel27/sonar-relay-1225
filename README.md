@@ -9,21 +9,26 @@ Deterministic paper-trading bot for the pump.fun 6-hour paper sprint
 replies with `orders` per slot, stops on `done`. Stdlib only, no
 randomness, no wall clock, no network.
 
-Strategy: probe mid-depth bonding curves (18–78 SOL real reserve) that
-show broad crowd absorption after a 7–38% dip, or two-wave confirmed
-momentum — gated on unique buyers, top-buyer and creator concentration,
-recycled-wallet share and positive net flow. Winners get hammer adds
-in small capped clips (≤0.88% of real reserve, 4–8 slot spacing);
-profits bank on a +45/+90/+160/+280% grid and at the graduation door.
-Fast cuts on stop-loss, trailing drawdown, reserve break, whale sell,
-flow flip and staleness (non-winners are cut by 1,400–3,000 slots so
-slots never lock for hours). A drawdown brake halves size past 18%,
-stops probes past 30% and flattens past 40%. Round trips follow a
-time-based pace quota — a linear curve to 34 distinct mints by 95% of
-the window; falling >20% behind escalates staged urgency: a looser
-gate (≥6 buyers, top ≤35%, 6–85 SOL reserve, non-negative net flow),
-small 0.03–0.08 SOL pace probes on the most active mints with fast
-+10%/−9%/240–400-slot exits, and rotation of stale non-winner slots.
+Strategy: two separate sleeves. The main sleeve probes mid-depth
+bonding curves (18–78 SOL real reserve) that show broad crowd
+absorption after a 7–38% dip, or two-wave confirmed momentum — gated
+on unique buyers, top-buyer and creator concentration, recycled-wallet
+share and positive net flow — and that gate is never loosened for
+pace. Hammer adds fire only into positions already green ≥+20% while
+buy flow accelerates, at most 6 clips per mint, per-mint exposure
+≤40% of equity. Profits bank early on a +25/+60/+120/+280% grid
+(15–20% slices) and at the graduation door; cuts are tight (−12%
+stop, −18% trailing after +50%, reserve break, whale sell, flow flip,
+staleness by 1,400–3,000 slots). A drawdown brake halves size past
+12%, stops main probes past 25% and flattens past 40%. The quota
+sleeve is a tiny separate insurance book for the round-trip
+guardrail: 0.02 SOL probes, max 2 open, only on safe candidates
+(15–70 SOL reserve, ≥10 unique buyers, top ≤25%, creator ≤15%,
+positive flow; loosened only after 80% of the window), fast
++8%/−7%/300-slot exits, stopping once 24 distinct round trips are
+banked. It only takes empty slots — the main sleeve leaves two slots
+free until the quota is met — except that a stale non-winner may be
+evicted when the pace deficit exceeds 6 after 60% of the window.
 Everything flattens near the end of the window.
 
 Run: `python3 main.py` (speaks the replay protocol on stdin/stdout).
