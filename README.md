@@ -19,16 +19,18 @@ buy flow accelerates, at most 6 clips per mint, per-mint exposure
 ≤40% of equity. Profits bank early on a +25/+60/+120/+280% grid
 (15–20% slices) and at the graduation door; cuts are tight (−12%
 stop, −18% trailing after +50%, reserve break, whale sell, flow flip,
-staleness by 1,400–3,000 slots). A drawdown brake halves size past
-12%, stops main probes past 25% and flattens past 40%. The quota
-sleeve is a tiny separate insurance book for the round-trip
-guardrail: 0.02 SOL probes, max 2 open, only on safe candidates
-(15–70 SOL reserve, ≥10 unique buyers, top ≤25%, creator ≤15%,
-positive flow; loosened only after 80% of the window), fast
-+8%/−7%/300-slot exits, stopping once 24 distinct round trips are
-banked. It only takes empty slots — the main sleeve leaves two slots
-free until the quota is met — except that a stale non-winner may be
-evicted when the pace deficit exceeds 6 after 60% of the window.
-Everything flattens near the end of the window.
+staleness by 1,400–3,000 slots). Main churn is capped: no re-probe of
+a mint for 600 slots after a full exit, at most one new main probe
+per 30 slots. A drawdown brake halves size past 12%, stops main
+probes past 25% and flattens past 40%. The quota sleeve is a tiny
+separate insurance book for the round-trip guardrail, running from
+the start on an early pace curve: 0.03 SOL probes, max 3 open, at
+least 6 slots between buys, 0.9 SOL total buy budget, on moderate
+candidates (10–80 SOL reserve, ≥7 unique buyers, top ≤30%, creator
+≤20%, net flow ≥ −0.1 SOL; loosened after 70% of the window), fast
++8%/−7%/240-slot exits, stopping once 27 distinct round trips are
+banked. While the pace deficit exceeds 2 the main sleeve leaves two
+slots free for it, and a stale non-winner may be evicted to free a
+reserved slot. Everything flattens near the end of the window.
 
 Run: `python3 main.py` (speaks the replay protocol on stdin/stdout).
