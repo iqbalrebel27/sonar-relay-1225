@@ -14,14 +14,23 @@ accelerating, capped per mint; profits bank early on a
 +25/+60/+120/+280% grid; cuts are tight (-12% stop, -18% trailing
 after +50%).  Main churn is capped: a mint fully exited cannot be
 re-probed for 600 slots, and at most one new main probe opens per
-30 slots.  The QUOTA sleeve is a tiny separate insurance book:
-0.03 SOL probes (max 3 open, >=6 slots between buys, 0.9 SOL total
-buy budget) on moderate candidates (10-80 SOL reserve, >=7 unique
-buyers, top <=30%, creator <=20%, net flow >= -0.1 SOL; loosened
-after 70% of the window), fast +8%/-7%/240-slot exits, running from
-the start on an early pace curve until 27 distinct round trips are
-banked, then it stops.  While the pace deficit exceeds 2 the main
-sleeve leaves two slots free for it.  A drawdown brake caps the
+30 slots.  The QUOTA sleeve is a deterministic rotation, not a
+filter: filtered quota sleeves (safe, then moderate gates) starved
+on the real tape and never banked enough distinct round trips, so
+from 2% of the window, every >=90 slots while round trips are below
+30 and fewer than 2 quota probes are open, it buys 0.025 SOL of a
+brand-new distinct mint -- the most recently active one (last trade
+<=300 slots ago, real reserve >=4 SOL so the 1% order cap passes,
+never bought by either sleeve, last trade not a creator sell), with
+no buyer/top-buyer/flow conditions at all.  Candidates sort by
+trade count over 600 slots descending, then mint name; if no fresh
+candidate exists, any active mint that has not round-tripped yet is
+used.  Exits are +6%/-6%/150-slot timeout, full size; a rejected
+buy is refunded and the next mint is tried immediately.  Total
+quota buys are capped at 1.0 SOL, rotation stops at 30 round trips,
+quota positions flatten before 97% of the window, and until 30
+round trips are banked the main sleeve holds at most 3 positions so
+rotation slots are always reserved.  A drawdown brake caps the
 downside.
 """
 import json
@@ -37,13 +46,17 @@ MAX_PENDING_ADDS = 5
 MAX_ADDS_PER_MINT = 6          # hammer clips per mint, hard cap
 MINT_EXPOSURE_CAP = 0.40       # per-mint exposure <= 40% of equity
 TOTAL_EXPOSURE_CAP = 0.85
-TARGET_RT = 27                 # quota sleeve: distinct round trips, then stop
-QUOTA_PROBE = 30_000_000       # 0.03 SOL quota probes
-QUOTA_MAX_OPEN = 3             # concurrent quota probes
-QUOTA_TIMEOUT = 240            # slots
-QUOTA_GAP = 6                  # min slots between quota buys
-QUOTA_BUDGET = 900_000_000     # 0.9 SOL total quota buys, hard cap
-PACE_END = 0.85                # early pace curve reaches TARGET_RT here
+TARGET_RT = 30                 # quota rotation: distinct round trips, then stop
+QUOTA_PROBE = 25_000_000       # 0.025 SOL quota buys
+QUOTA_MAX_OPEN = 2             # concurrent quota probes
+QUOTA_TIMEOUT = 150            # slots
+QUOTA_GAP = 90                 # rotation interval: min slots between quota buys
+QUOTA_BUDGET = 1_000_000_000   # 1.0 SOL total quota buys, hard cap
+QUOTA_START_PROG = 0.02        # rotation starts at 2% of the window
+QUOTA_FLATTEN_PROG = 0.965     # quota positions flatten before 97%
+QUOTA_FRESH_SLOTS = 300        # last trade this recent = fresh candidate
+QUOTA_MIN_REAL = 4 * SOL       # reserve floor so the 1% order cap passes
+MAIN_CAP_UNTIL_RT = 3          # main positions cap while RT < TARGET_RT
 MAIN_REENTRY_COOLDOWN = 600    # slots after a full exit before re-probe
 MAIN_PROBE_GAP = 30            # at most one new main probe per 30 slots
 
@@ -65,7 +78,8 @@ def num(v, default=0):
 class Mint:
     __slots__ = ("mint", "creator", "first_slot", "vq", "vt", "real",
                  "price", "peak_price", "peak_real", "buckets", "completed",
-                 "whale_slot", "reserve_hist", "last_slot")
+                 "whale_slot", "reserve_hist", "last_slot",
+                 "last_trade_slot", "last_creator_sell")
 
     def __init__(self, mint, slot):
         self.mint = mint
@@ -82,6 +96,8 @@ class Mint:
         self.whale_slot = -10 ** 9
         self.reserve_hist = []    # (slot, real)
         self.last_slot = slot
+        self.last_trade_slot = -10 ** 9
+        self.last_creator_sell = False
 
     def set_reserves(self, vq, vt, real, slot):
         if vq > 0:
@@ -103,13 +119,17 @@ class Mint:
                 self.reserve_hist = self.reserve_hist[-80:]
 
     def add_trade(self, slot, user, sol, is_buy):
+        # bucket: [net, {user: buy}, buy_total, creator_buy, trade_count]
         b = slot // 30
         cur = self.buckets.get(b)
         if cur is None:
-            cur = [0, {}, 0, 0]
+            cur = [0, {}, 0, 0, 0]
             self.buckets[b] = cur
             for old in [k for k in self.buckets if k < b - 24]:
                 del self.buckets[old]
+        cur[4] += 1
+        self.last_trade_slot = slot
+        self.last_creator_sell = (not is_buy and user == self.creator)
         if is_buy:
             cur[0] += sol
             cur[1][user] = cur[1].get(user, 0) + sol
@@ -139,6 +159,11 @@ class Mint:
                 (top / buy_total if buy_total else 1.0),
                 (creator_buy / buy_total if buy_total else 0.0), net)
 
+    def trade_count(self, slot, span=600):
+        """Trades in the last `span` slots (quota rotation ranking)."""
+        lo = (slot - span) // 30
+        return sum(cur[4] for b, cur in self.buckets.items() if b >= lo)
+
     def net_flow(self, slot, span, offset=0):
         hi = (slot - offset) // 30
         lo = (slot - offset - span) // 30
@@ -161,7 +186,7 @@ class Position:
                  "peak_real", "probe_size", "quota_probe", "exit_timeout")
 
     def __init__(self, mint, slot, price, real, probe_size,
-                 quota_probe=False, exit_timeout=240):
+                 quota_probe=False, exit_timeout=150):
         self.mint = mint
         self.entry_slot = slot
         self.peak_price = price
@@ -173,7 +198,7 @@ class Position:
         self.last_flip_slot = -10 ** 9
         self.peak_real = real
         self.probe_size = probe_size
-        # tiny quota-sleeve probe: fast +8%/-7%/240-slot exit (see decide)
+        # quota-rotation probe: fast +6%/-6%/150-slot exit (see decide)
         self.quota_probe = quota_probe
         self.exit_timeout = exit_timeout
 
@@ -201,6 +226,8 @@ class Bot:
         self.cooldown = {}        # mint -> slot; rejected-order retry brake
         self.quota_spent = 0      # lamports of quota buys ordered (budget)
         self.last_quota_slot = -10 ** 9
+        self.next_quota_scan = -10 ** 9   # earliest slot to scan candidates
+        self.ever_bought = set()  # mints with a filled buy (either sleeve)
         self.last_main_probe_slot = -10 ** 9
         
     # ---------- helpers ----------
@@ -287,12 +314,24 @@ class Bot:
         pend = self.pending.pop(cid, None) if cid else None
         if str(f.get("status")) != "filled":
             if pend and pend.get("quota_probe") and pend.get("quote"):
-                # a rejected quota buy never spent the budget
+                # a rejected quota buy never spent the budget and does
+                # not count as a round trip: clear the rotation timer
+                # so the next mint is tried on the very next slot (the
+                # rejected mint itself sits in cooldown below)
                 self.quota_spent = max(0, self.quota_spent - pend["quote"])
+                if pend.get("side") == "buy":
+                    self.last_quota_slot = -10 ** 9
+                    self.next_quota_scan = -10 ** 9
             name = f.get("mint")
             if name:
                 m = self.mints.get(name)
-                wait = 2000 if (m and m.completed) else 60
+                if m and m.completed:
+                    wait = 2000
+                elif pend and pend.get("quota_probe") \
+                        and pend.get("side") == "sell":
+                    wait = 10      # quota exit retry: do not stall the RT
+                else:
+                    wait = 60
                 self.cooldown[name] = slot + wait
             return
         name = f.get("mint")
@@ -300,6 +339,7 @@ class Bot:
             return
         quote = num(f.get("quote_lamports"))
         if f.get("side") == "buy":
+            self.ever_bought.add(name)
             if quote > self.rt_buys.get(name, 0):
                 self.rt_buys[name] = quote
             if name not in self.positions:
@@ -308,11 +348,11 @@ class Bot:
                     name, slot, m.price if m else 0.0,
                     m.real if m else 0, quote,
                     bool(pend and pend.get("quota_probe")),
-                    num(pend.get("exit_timeout"), 240) if pend else 240)
+                    num(pend.get("exit_timeout"), 150) if pend else 150)
             elif pend and pend.get("quota_probe"):
                 self.positions[name].quota_probe = True
                 self.positions[name].exit_timeout = \
-                    num(pend.get("exit_timeout"), 240)
+                    num(pend.get("exit_timeout"), 150)
         elif f.get("side") == "sell":
             if self.rt_buys.get(name, 0) >= 10_000_000:
                 self.rt_done.add(name)
@@ -377,29 +417,22 @@ class Bot:
 
         # Round-trip accounting (fills only, see ingest_fill): rt_done
         # holds mints whose filled buy was >= 0.01 SOL and that later
-        # filled a sell.  The quota sleeve runs from the start on an
-        # early pace curve (TARGET_RT by PACE_END) until 27 distinct
-        # round trips are banked or its 0.9 SOL buy budget is spent;
-        # the main gate is NEVER loosened for pace.  While the pace
-        # deficit exceeds 2, two slots are reserved for the sleeve.
+        # filled a sell.  The quota sleeve is a deterministic rotation
+        # with NO pace/deficit condition: from QUOTA_START_PROG, every
+        # >=QUOTA_GAP slots, while rt_count < TARGET_RT, fewer than
+        # QUOTA_MAX_OPEN quota probes are open and a position slot is
+        # free, it buys one brand-new distinct mint (see probe scan).
+        # The main gate is NEVER loosened for pace; instead the main
+        # sleeve holds at most MAIN_CAP_UNTIL_RT positions until the
+        # round trips are banked, reserving rotation slots.
         rt_count = len(self.rt_done)
-        open_new = {n for n in self.account_pos if n not in self.rt_done}
-        open_new |= {p["mint"] for p in self.pending_buys()
-                     if p["mint"] not in self.rt_done}
-        expected_rt = TARGET_RT * min(max(prog / PACE_END, 0.0), 1.0)
-        deficit = expected_rt - (rt_count + len(open_new))
         quota_active = (rt_count < TARGET_RT
+                        and prog >= QUOTA_START_PROG
                         and self.quota_spent + QUOTA_PROBE <= QUOTA_BUDGET)
         quota_open = {n for n, p in self.positions.items()
                       if p.quota_probe and n in self.account_pos}
         quota_open |= {p["mint"] for p in self.pending_buys()
                        if p.get("quota_probe")}
-        slots_used = len(set(self.account_pos) |
-                         {p["mint"] for p in self.pending_buys()})
-        slots_full = slots_used >= MAX_POSITIONS
-        # stale eviction frees a reserved slot when main positions
-        # already fill the book while the sleeve is behind pace
-        evict_stale = quota_active and prog > 0.35 and deficit > 2
 
         # ----- sells first -----
         for name in sorted(self.account_pos):
@@ -428,15 +461,18 @@ class Bot:
             held = slot - pos.entry_slot
             sell_frac = None
             slip = 1500
-            if flattening or m.completed:
-                sell_frac, slip = 1.0, 3000
+            if flattening or m.completed \
+                    or (pos.quota_probe and prog >= QUOTA_FLATTEN_PROG):
+                sell_frac, slip = 1.0, 3000   # quota flattens before 97%
             elif m.real >= 80 * SOL:
                 sell_frac = 1.0
             elif slot - m.whale_slot <= 3:
                 sell_frac = 1.0
-            elif pos.quota_probe and (pnl_pct >= 0.08 or pnl_pct <= -0.07
+            elif pos.quota_probe and (pnl_pct >= 0.06 or pnl_pct <= -0.06
                                         or held >= QUOTA_TIMEOUT):
-                sell_frac = 1.0        # quota exit: +8% / -7% / 240 slots
+                # quota exit: +6% / -6% / 150 slots; wide slippage so
+                # the tiny exit fills and banks the round trip
+                sell_frac, slip = 1.0, 3000
             elif pnl_pct <= -0.12:
                 sell_frac = 1.0        # tight main stop
             elif peak_pct >= 0.50 and pos.peak_price > 0 and \
@@ -450,9 +486,6 @@ class Bot:
                 sell_frac = 1.0
             elif held >= 3000 and pnl_pct < 1.50:
                 sell_frac = 1.0        # only a big winner may sit longer
-            elif evict_stale and slots_full and not pos.quota_probe \
-                    and held > 900 and pnl_pct < 0.15:
-                sell_frac = 1.0        # deficit>2: free a reserved slot
             elif not pos.quota_probe:
                 # flow-flip: two negative readings spaced apart
                 if m.net_flow(slot, 180) < 0 and pnl_pct < 0.20 and held > 120:
@@ -482,10 +515,12 @@ class Bot:
                                "token_amount": str(amount),
                                "max_slippage_bps": slip})
                 self.pending[cid] = {"mint": name, "side": "sell", "slot": slot,
-                                     "cost_share": cost_share}
+                                     "cost_share": cost_share,
+                                     "quota_probe": pos.quota_probe}
 
-        # quota probes may open until 96%: their 240-slot timeout exits
-        # complete before the 97% flatten; main probes stop at 93%
+        # quota rotation may open until 96%: the 150-slot timeout and
+        # the QUOTA_FLATTEN_PROG sell complete before the 97% flatten;
+        # main probes stop at 93%
         if flattening or prog >= 0.96:
             return orders[:MAX_ORDERS]
 
@@ -545,31 +580,34 @@ class Bot:
             pending_adds += 1
             total_exposure += clip
 
-        # ----- probes: main sleeve (strict v1 gate) + quota sleeve -----
+        # ----- probes: quota rotation first, then main (strict gate) --
         open_mints = set(self.account_pos) | \
             {p["mint"] for p in self.pending_buys()}
         open_count = len(open_mints)
         main_open = len(open_mints - quota_open)
         if slot <= self.flatten_until:
             return orders[:MAX_ORDERS]
-        # while the pace deficit exceeds 2, main leaves two slots empty
-        # for the quota sleeve; on pace it may use the whole book
-        main_cap = (MAX_POSITIONS - 2 if quota_active and deficit > 2
+        # reserve rotation slots: main holds at most 3 positions until
+        # TARGET_RT round trips are banked (or the quota budget ends)
+        main_cap = (MAIN_CAP_UNTIL_RT
+                    if rt_count < TARGET_RT
+                    and self.quota_spent + QUOTA_PROBE <= QUOTA_BUDGET
                     else MAX_POSITIONS)
         # anti-churn: at most one new main probe per MAIN_PROBE_GAP slots
         scan_main = (slot % 6 == 0 and prog < 0.93 and not stop_probes
                      and main_open < main_cap
                      and slot - self.last_main_probe_slot >= MAIN_PROBE_GAP)
-        scan_quota = (slot % 6 == 3 and quota_active and dd <= 0.40
+        # rotation schedule only: no pace/deficit/drawdown condition
+        scan_quota = (quota_active
                       and len(quota_open) < QUOTA_MAX_OPEN
-                      and rt_count + len(quota_open) < TARGET_RT
                       and slot - self.last_quota_slot >= QUOTA_GAP
+                      and slot >= self.next_quota_scan
                       and open_count < MAX_POSITIONS)
         if not (scan_main or scan_quota):
             return orders[:MAX_ORDERS]
-        loose_quota = prog > 0.70      # quota gate loosens past 70%
         main_cands = []
-        quota_cands = []
+        quota_fresh = []
+        quota_fallback = []
         for name in sorted(self.active):
             m = self.mints[name]
             if m.completed or m.price <= 0 or m.real <= 0:
@@ -578,7 +616,25 @@ class Bot:
                 continue
             if slot < self.cooldown.get(name, -1):
                 continue
-            if slot - m.last_slot > (1200 if loose_quota else 600):
+            if scan_quota and name not in self.rt_done:
+                # deterministic rotation ranking: trade count over the
+                # last 600 slots descending, then mint name.  Fresh
+                # tier: brand-new distinct mint, last trade <=300
+                # slots, reserve >=4 SOL, last trade not a creator
+                # sell -- and NO buyer/top/flow conditions.  Fallback
+                # tier (used only when fresh is empty): any active
+                # mint that has not round-tripped yet.
+                rank = (-m.trade_count(slot, 600), name)
+                if name not in self.ever_bought \
+                        and slot - m.last_trade_slot <= QUOTA_FRESH_SLOTS \
+                        and m.real >= QUOTA_MIN_REAL \
+                        and not m.last_creator_sell:
+                    quota_fresh.append(rank)
+                elif slot - m.last_slot <= 1500:
+                    quota_fallback.append(rank)
+            if not scan_main:
+                continue
+            if slot - m.last_slot > 600:
                 continue
             if slot - m.whale_slot <= 30:
                 continue
@@ -587,7 +643,7 @@ class Bot:
             if buy_total <= 0:
                 continue
             net180 = m.net_flow(slot, 180)
-            if scan_main and 18 * SOL <= m.real <= 78 * SOL:
+            if 18 * SOL <= m.real <= 78 * SOL:
                 exited = self.exited.get(name)
                 retry_ok = True
                 if exited is not None:
@@ -616,29 +672,64 @@ class Bot:
                             + (6.0 if momentum else 0.0) \
                             + (4.0 if absorbed else 0.0) - top_share * 8.0
                         main_cands.append((-score, name))
-            if scan_quota and name not in self.rt_done:
-                if loose_quota:
-                    safe = (6 * SOL <= m.real <= 85 * SOL and uniq >= 5
-                            and top_share <= 0.40
-                            and creator_share <= 0.30
-                            and net180 >= -0.3 * SOL)
-                else:
-                    # moderate gate: the R3 safe gate starved the
-                    # sleeve on the real dev tape (only 4 mints added)
-                    safe = (10 * SOL <= m.real <= 80 * SOL and uniq >= 7
-                            and top_share <= 0.30
-                            and creator_share <= 0.20
-                            and net180 >= -0.1 * SOL)
-                if safe:
-                    score = uniq * 0.35 + (buy_total / m.real) * 50.0 \
-                        + (net180 / m.real) * 100 - top_share * 8.0
-                    quota_cands.append((-score, name))
         main_cands.sort()
-        quota_cands.sort()
+        quota_fresh.sort()
+        quota_fallback.sort()
+        # rotation buy first (one per >=90 slots): fresh tier, else
+        # fallback tier; a candidate whose size cannot clear the
+        # round-trip floor is skipped for the next mint in line
+        if scan_quota:
+            bought = False
+            for _neg, name in quota_fresh + quota_fallback:
+                if len(orders) >= MAX_ORDERS \
+                        or open_count >= MAX_POSITIONS \
+                        or self.quota_spent + QUOTA_PROBE > QUOTA_BUDGET:
+                    break
+                if name in self.account_pos or self.pending_for(name):
+                    continue
+                m = self.mints[name]
+                # 0.75% of reserve: margin under the 1% order cap if
+                # the reserve drops during execution latency (the
+                # fresh tier's >=4 SOL floor already keeps 0.025 SOL
+                # at <=0.625%)
+                size = int(min(QUOTA_PROBE, 0.0075 * m.real,
+                               self.cash * 0.95))
+                if size < MIN_RT_BUY:
+                    continue
+                cid = self.order_id()
+                orders.append({"side": "buy", "client_id": cid,
+                               "mint": name,
+                               "quote_lamports": str(size),
+                               "max_slippage_bps": 1000})
+                self.pending[cid] = {"mint": name, "side": "buy",
+                                     "slot": slot, "add": False,
+                                     "quota_probe": True, "quote": size,
+                                     "exit_timeout": QUOTA_TIMEOUT}
+                self.quota_spent += size
+                self.last_quota_slot = slot
+                if name not in self.positions:
+                    self.positions[name] = Position(
+                        name, slot, m.price, m.real, size, True,
+                        QUOTA_TIMEOUT)
+                else:
+                    self.positions[name].quota_probe = True
+                    self.positions[name].exit_timeout = QUOTA_TIMEOUT
+                    self.positions[name].entry_slot = slot
+                quota_open.add(name)
+                open_count += 1
+                total_exposure += size
+                bought = True
+                break                  # one rotation buy per interval
+            if not bought:
+                # no usable candidate right now: rescan in 30 slots
+                # instead of scanning the whole active set every slot
+                self.next_quota_scan = slot + 30
         for _neg, name in main_cands:
             if len(orders) >= MAX_ORDERS or open_count >= MAX_POSITIONS \
                     or main_open >= main_cap:
                 break
+            if name in self.account_pos or self.pending_for(name):
+                continue               # rotation took it this scan
             m = self.mints[name]
             base = (0.35 + 0.45 * min(1.0, m.real / (78 * SOL))) * SOL
             size = int(min(base * earn * size_scale, 0.0088 * m.real,
@@ -662,39 +753,6 @@ class Bot:
             total_exposure += size
             self.last_main_probe_slot = slot
             break                      # one new main probe per gap window
-        for _neg, name in quota_cands:
-            if len(orders) >= MAX_ORDERS or open_count >= MAX_POSITIONS \
-                    or len(quota_open) >= QUOTA_MAX_OPEN \
-                    or rt_count + len(quota_open) >= TARGET_RT \
-                    or slot - self.last_quota_slot < QUOTA_GAP \
-                    or self.quota_spent + QUOTA_PROBE > QUOTA_BUDGET:
-                break
-            if name in self.account_pos or self.pending_for(name):
-                continue               # main sleeve took it this scan
-            m = self.mints[name]
-            size = int(min(QUOTA_PROBE, 0.0088 * m.real,
-                           self.cash * 0.95))
-            if size < MIN_RT_BUY:
-                continue
-            cid = self.order_id()
-            orders.append({"side": "buy", "client_id": cid, "mint": name,
-                           "quote_lamports": str(size),
-                           "max_slippage_bps": 1000})
-            self.pending[cid] = {"mint": name, "side": "buy", "slot": slot,
-                                 "add": False, "quota_probe": True,
-                                 "quote": size,
-                                 "exit_timeout": QUOTA_TIMEOUT}
-            self.quota_spent += size
-            self.last_quota_slot = slot
-            if name not in self.positions:
-                self.positions[name] = Position(
-                    name, slot, m.price, m.real, size, True, QUOTA_TIMEOUT)
-            else:
-                self.positions[name].quota_probe = True
-                self.positions[name].exit_timeout = QUOTA_TIMEOUT
-            quota_open.add(name)
-            open_count += 1
-            total_exposure += size
         return orders[:MAX_ORDERS]
 
     # ---------- main loop ----------
@@ -733,6 +791,7 @@ class Bot:
                 if not isinstance(mk, dict) or not mk.get("mint"):
                     continue
                 m = self.mint(mk["mint"], slot)
+                self.active.add(mk["mint"])   # fallback rotation pool
                 m.set_reserves(
                     num(mk.get("virtual_quote_reserves")) or num(mk.get("virtual_sol_reserves")),
                     num(mk.get("virtual_token_reserves")),
