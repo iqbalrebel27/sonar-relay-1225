@@ -7,15 +7,17 @@ randomness, no wall clock, no network.  All iteration is sorted.
 
 Idea: two separate sleeves.  The MAIN sleeve is a confirmed-momentum
 reclaim gate, written for this entry: real reserve 14-76 SOL, at
-least 13 unique buyers in 600 slots, top buyer <=23% and creator
-<=14% of buy volume, buy/sell flow ratio >=1.5 over 180 slots,
+least 12 unique buyers in 600 slots, top buyer <=23% and creator
+<=14% of buy volume, buy/sell flow ratio >=1.4 over 180 slots,
 price at or above the 600-slot trade VWAP, a 6-28% pullback from
 the peak that is already reclaiming (price >=12% off the 300-slot
 trough and making a higher high versus 60 slots ago).  Probes are
-0.5-1.4 SOL by signal quality, hard-capped at 0.9% of reserve.
+0.9-2.4 SOL by signal quality, hard-capped at 0.92% of reserve.
 Earned adds fire only into positions green >=+22%, spaced >=7
-slots, at most 12 per mint, sized up only from realized profit.
-Profits bank on a +70/+160/+320% grid (10/15/25% slices), a -28%
+slots, at most 16 per mint, clip 2.5x the earlier size and sized up
+only from realized profit; per-mint exposure may reach 60% of
+equity once realized profit is positive (40% before that).
+Profits bank on a +70/+160/+320% grid (10/15/20% slices), a -30%
 trailing stop arms after +140%, and cuts are a -13% stop, flow
 flip, creator sell, the 76 SOL door bank / 81 SOL full exit, and a
 drawdown brake.  Main holds at most 3 positions until 30 round
@@ -48,8 +50,9 @@ MIN_RT_BUY = 11_000_000        # > 0.01 SOL round-trip floor
 MAX_ORDERS = 16
 MAX_POSITIONS = 5
 MAX_PENDING_ADDS = 5
-MAX_ADDS_PER_MINT = 12         # earned-add clips per mint, hard cap
-MINT_EXPOSURE_CAP = 0.40       # per-mint exposure <= 40% of equity
+MAX_ADDS_PER_MINT = 16         # earned-add clips per mint, hard cap
+MINT_EXPOSURE_CAP = 0.40       # per-mint exposure <= 40% of equity ...
+MINT_EXPOSURE_CAP_EARNED = 0.60  # ... rising to 60% once realized > 0
 TOTAL_EXPOSURE_CAP = 0.85
 TARGET_RT = 30                 # quota rotation: distinct round trips, then stop
 QUOTA_PROBE = 25_000_000       # 0.025 SOL quota buys
@@ -524,8 +527,8 @@ class Bot:
             elif pnl_pct <= -0.13:
                 sell_frac = 1.0        # main stop -13%
             elif peak_pct >= 1.40 and pos.peak_price > 0 and \
-                    m.price <= 0.72 * pos.peak_price:
-                sell_frac = 1.0        # -28% trailing, armed after +140%
+                    m.price <= 0.70 * pos.peak_price:
+                sell_frac = 1.0        # -30% trailing, armed after +140%
             elif pos.peak_real > 0 and m.real < 0.80 * pos.peak_real and held > 20:
                 sell_frac = 1.0
             elif held >= 1400 and peak_pct < 0.25:
@@ -548,8 +551,8 @@ class Bot:
                     sell_frac = 0.35   # door bank at 76, full exit at 81
                     pos.door_banked = True
                 if sell_frac is None and not pos.quota_probe:
-                    # bank grid: +70% sell 10%, +160% sell 15%, +320% 25%
-                    for level, frac in ((3.20, 0.25), (1.60, 0.15),
+                    # bank grid: +70% sell 10%, +160% sell 15%, +320% 20%
+                    for level, frac in ((3.20, 0.20), (1.60, 0.15),
                                         (0.70, 0.10)):
                         if pnl_pct >= level and level not in pos.banked:
                             pos.banked.add(level)
@@ -577,6 +580,10 @@ class Bot:
                              for n, (t, _c) in sorted(self.account_pos.items()))
         pending_adds = sum(1 for p in self.pending_buys() if p.get("add"))
         earn = 1.0 + min(1.2, max(0.0, self.realized) / (4 * SOL))
+        # per-mint exposure cap: 60% of equity once realized profit is
+        # banked, 40% before that (total-exposure and DD brakes hold)
+        mint_cap = (MINT_EXPOSURE_CAP_EARNED if self.realized > 0
+                    else MINT_EXPOSURE_CAP)
         for name in sorted(self.account_pos):
             if len(orders) >= MAX_ORDERS or pending_adds >= MAX_PENDING_ADDS:
                 break
@@ -593,8 +600,8 @@ class Bot:
                 continue               # hard cap on clips per mint
             if self.pending_for(name, "sell"):
                 continue
-            if slot - pos.last_add_slot < 10:
-                continue               # earned adds spaced >=7 slots (10 used)
+            if slot - pos.last_add_slot < 7:
+                continue               # earned adds spaced >=7 slots
             value = token * m.price
             pnl_pct = value / cost - 1.0 if cost > 0 else 0.0
             # earned adds ONLY into a position already green >= +22%
@@ -609,12 +616,13 @@ class Bot:
                 continue
             if dd > 0.30:
                 continue
-            # earned clip: small, scaled by realized profit only, so
-            # 12 adds cannot dwarf the probe before any bank fires
-            clip = int(0.12 * SOL * earn) * size_scale
+            # earned clip: 2.5x the earlier 0.12 SOL clip, scaled by
+            # realized profit only, at most 16 per mint, capped at
+            # 0.92% of reserve and the per-mint exposure cap above
+            clip = int(0.30 * SOL * earn) * size_scale
             clip *= 1.0 + 0.5 * min(1.0, pnl_pct)
-            clip = int(min(clip, 0.009 * m.real,
-                           MINT_EXPOSURE_CAP * eq - value,
+            clip = int(min(clip, 0.0092 * m.real,
+                           mint_cap * eq - value,
                            TOTAL_EXPOSURE_CAP * eq - total_exposure,
                            self.cash * 0.95))
             if clip < MIN_RT_BUY:
@@ -638,10 +646,8 @@ class Bot:
         if slot <= self.flatten_until:
             return orders[:MAX_ORDERS]
         # reserve rotation slots: main holds at most 3 positions until
-        # TARGET_RT round trips are banked (or the quota budget ends)
-        main_cap = (MAIN_CAP_UNTIL_RT
-                    if rt_count < TARGET_RT
-                    and self.quota_spent + QUOTA_PROBE <= QUOTA_BUDGET
+        # TARGET_RT round trips are banked, no exceptions
+        main_cap = (MAIN_CAP_UNTIL_RT if rt_count < TARGET_RT
                     else MAX_POSITIONS)
         # anti-churn: at most one new main probe per MAIN_PROBE_GAP slots
         scan_main = (slot % 6 == 0 and prog < 0.93 and not stop_probes
@@ -693,8 +699,8 @@ class Bot:
             if buy_total <= 0:
                 continue
             # confirmed-momentum reclaim gate (all conditions required):
-            # reserve 14-76 SOL, >=13 unique buyers, top <=23%,
-            # creator <=14%, 180-slot buy/sell flow ratio >=1.5,
+            # reserve 14-76 SOL, >=12 unique buyers, top <=23%,
+            # creator <=14%, 180-slot buy/sell flow ratio >=1.4,
             # price >= 600-slot VWAP, 6-28% pullback from peak that is
             # reclaiming with a higher high versus 60 slots ago
             if 14 * SOL <= m.real <= 76 * SOL:
@@ -717,10 +723,10 @@ class Bot:
                            and m.price >= 1.12 * trough
                            and p60 is not None and p60 > 0
                            and m.price > 1.04 * p60)
-                if retry_ok and uniq >= 13 and top_share <= 0.23 \
+                if retry_ok and uniq >= 12 and top_share <= 0.23 \
                         and creator_share <= 0.14 and net180 > 0 \
                         and _n > 0 \
-                        and flow_ratio >= 1.5 \
+                        and flow_ratio >= 1.4 \
                         and vwap > 0 and m.price >= 1.03 * vwap \
                         and 0.06 <= dip <= 0.28 and reclaim:
                     score = (min(flow_ratio, 4.0) * 3.0 + uniq * 0.15
@@ -786,12 +792,14 @@ class Bot:
             if name in self.account_pos or self.pending_for(name):
                 continue               # rotation took it this scan
             m = self.mints[name]
-            # probe 0.5-1.4 SOL by signal quality, capped at 0.9% of
-            # reserve (and by the exposure/cash caps below)
+            # probe 0.9-2.4 SOL by signal quality (earn may lift a
+            # mid-quality probe, never past the 2.4 SOL ceiling),
+            # capped at 0.92% of reserve and the exposure/cash caps
             quality = min(1.0, max(0.0, -neg_score) / 18.0)
-            base = (0.5 + 0.9 * quality) * SOL
-            size = int(min(base * earn * size_scale, 0.009 * m.real,
-                           MINT_EXPOSURE_CAP * eq,
+            base = (0.9 + 1.5 * quality) * SOL
+            size = int(min(base * earn * size_scale, 2.4 * SOL,
+                           0.0092 * m.real,
+                           mint_cap * eq,
                            TOTAL_EXPOSURE_CAP * eq - total_exposure,
                            self.cash * 0.95))
             if size < MIN_RT_BUY:

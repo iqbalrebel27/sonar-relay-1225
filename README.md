@@ -10,16 +10,18 @@ replies with `orders` per slot, stops on `done`. Stdlib only, no
 randomness, no wall clock, no network.
 
 Strategy: two separate sleeves. The main sleeve is a
-confirmed-momentum reclaim gate: real reserve 14–76 SOL, ≥13 unique
+confirmed-momentum reclaim gate: real reserve 14–76 SOL, ≥12 unique
 buyers in 600 slots, top buyer ≤23% and creator ≤14% of buy volume,
-180-slot buy/sell flow ratio ≥1.5, price at or above the 600-slot
+180-slot buy/sell flow ratio ≥1.4, price at or above the 600-slot
 trade VWAP, and a 6–28% pullback from the peak that is already
 reclaiming (≥12% off the 300-slot trough, higher high versus 60 slots
-ago). Probes are 0.5–1.4 SOL by signal quality, hard-capped at 0.9%
+ago). Probes are 0.9–2.4 SOL by signal quality, hard-capped at 0.92%
 of reserve. Earned adds fire only into positions green ≥+22%, spaced
-≥7 slots, at most 12 per mint, sized up only from realized profit,
-per-mint exposure ≤40% of equity. Profits bank on a +70/+160/+320%
-grid (10/15/25% slices); a −28% trailing stop arms after +140%; cuts
+≥7 slots, at most 16 per mint, clip 2.5× the earlier size, sized up
+only from realized profit, per-mint exposure ≤60% of equity once
+realized profit is positive (40% before that). Profits bank on a
++70/+160/+320% grid (10/15/20% slices); a −30% trailing stop arms
+after +140%; cuts
 are a −13% stop, flow flip, creator sell, reserve break, whale sell,
 staleness by 1,400–3,000 slots, and the graduation door (bank 35% at
 76 SOL reserve, full exit at 81). Main holds at most 3 positions
