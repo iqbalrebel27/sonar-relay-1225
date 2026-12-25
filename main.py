@@ -5,16 +5,21 @@ Protocol: read hello, then batch messages (one per slot), reply with
 orders for that slot; stop on done.  Deterministic, stdlib only: no
 randomness, no wall clock, no network.  All iteration is sorted.
 
-Idea: two separate sleeves.  The MAIN sleeve keeps the strict v1 gate
-(mid-depth curves, broad crowd absorption after a dip or two-wave
-momentum) and never loosens it for pace: loosening the main gate to
-chase the round-trip guardrail cost more PnL than it bought.  Hammer
-adds fire only into positions already green >= +20% while buy flow is
-accelerating, capped per mint; profits bank early on a
-+25/+60/+120/+280% grid; cuts are tight (-12% stop, -18% trailing
-after +50%).  Main churn is capped: a mint fully exited cannot be
-re-probed for 600 slots, and at most one new main probe opens per
-30 slots.  The QUOTA sleeve is a deterministic rotation, not a
+Idea: two separate sleeves.  The MAIN sleeve is a confirmed-momentum
+reclaim gate, written for this entry: real reserve 14-76 SOL, at
+least 13 unique buyers in 600 slots, top buyer <=23% and creator
+<=14% of buy volume, buy/sell flow ratio >=1.5 over 180 slots,
+price at or above the 600-slot trade VWAP, a 6-28% pullback from
+the peak that is already reclaiming (price >=12% off the 300-slot
+trough and making a higher high versus 60 slots ago).  Probes are
+0.5-1.4 SOL by signal quality, hard-capped at 0.9% of reserve.
+Earned adds fire only into positions green >=+22%, spaced >=7
+slots, at most 12 per mint, sized up only from realized profit.
+Profits bank on a +70/+160/+320% grid (10/15/25% slices), a -28%
+trailing stop arms after +140%, and cuts are a -13% stop, flow
+flip, creator sell, the 76 SOL door bank / 81 SOL full exit, and a
+drawdown brake.  Main holds at most 3 positions until 30 round
+trips are banked.  The QUOTA sleeve is a deterministic rotation, not a
 filter: filtered quota sleeves (safe, then moderate gates) starved
 on the real tape and never banked enough distinct round trips, so
 from 2% of the window, every >=90 slots while round trips are below
@@ -43,7 +48,7 @@ MIN_RT_BUY = 11_000_000        # > 0.01 SOL round-trip floor
 MAX_ORDERS = 16
 MAX_POSITIONS = 5
 MAX_PENDING_ADDS = 5
-MAX_ADDS_PER_MINT = 6          # hammer clips per mint, hard cap
+MAX_ADDS_PER_MINT = 12         # earned-add clips per mint, hard cap
 MINT_EXPOSURE_CAP = 0.40       # per-mint exposure <= 40% of equity
 TOTAL_EXPOSURE_CAP = 0.85
 TARGET_RT = 30                 # quota rotation: distinct round trips, then stop
@@ -58,7 +63,7 @@ QUOTA_FRESH_SLOTS = 300        # last trade this recent = fresh candidate
 QUOTA_MIN_REAL = 4 * SOL       # reserve floor so the 1% order cap passes
 MAIN_CAP_UNTIL_RT = 3          # main positions cap while RT < TARGET_RT
 MAIN_REENTRY_COOLDOWN = 600    # slots after a full exit before re-probe
-MAIN_PROBE_GAP = 30            # at most one new main probe per 30 slots
+MAIN_PROBE_GAP = 60            # at most one new main probe per 60 slots
 
 
 def num(v, default=0):
@@ -78,8 +83,9 @@ def num(v, default=0):
 class Mint:
     __slots__ = ("mint", "creator", "first_slot", "vq", "vt", "real",
                  "price", "peak_price", "peak_real", "buckets", "completed",
-                 "whale_slot", "reserve_hist", "last_slot",
-                 "last_trade_slot", "last_creator_sell")
+                 "whale_slot", "reserve_hist", "price_hist", "last_slot",
+                 "last_trade_slot", "last_creator_sell",
+                 "creator_sell_slot")
 
     def __init__(self, mint, slot):
         self.mint = mint
@@ -95,9 +101,11 @@ class Mint:
         self.completed = False
         self.whale_slot = -10 ** 9
         self.reserve_hist = []    # (slot, real)
+        self.price_hist = []      # (slot, price), same cadence
         self.last_slot = slot
         self.last_trade_slot = -10 ** 9
         self.last_creator_sell = False
+        self.creator_sell_slot = -10 ** 9
 
     def set_reserves(self, vq, vt, real, slot):
         if vq > 0:
@@ -117,19 +125,30 @@ class Mint:
             self.reserve_hist.append((slot, self.real))
             if len(self.reserve_hist) > 80:
                 self.reserve_hist = self.reserve_hist[-80:]
+            if self.price > 0:
+                self.price_hist.append((slot, self.price))
+                if len(self.price_hist) > 80:
+                    self.price_hist = self.price_hist[-80:]
 
     def add_trade(self, slot, user, sol, is_buy):
-        # bucket: [net, {user: buy}, buy_total, creator_buy, trade_count]
+        # bucket: [net, {user: buy}, buy_total, creator_buy, trade_count,
+        #          sell_total, vwap_num, vwap_den]
         b = slot // 30
         cur = self.buckets.get(b)
         if cur is None:
-            cur = [0, {}, 0, 0, 0]
+            cur = [0, {}, 0, 0, 0, 0, 0.0, 0]
             self.buckets[b] = cur
             for old in [k for k in self.buckets if k < b - 24]:
                 del self.buckets[old]
         cur[4] += 1
         self.last_trade_slot = slot
         self.last_creator_sell = (not is_buy and user == self.creator)
+        if self.last_creator_sell:
+            self.creator_sell_slot = slot
+        if self.price > 0:
+            # trade VWAP leg: sol-weighted price at the trade's reserves
+            cur[6] += self.price * sol
+            cur[7] += sol
         if is_buy:
             cur[0] += sol
             cur[1][user] = cur[1].get(user, 0) + sol
@@ -138,26 +157,35 @@ class Mint:
                 cur[3] += sol
         else:
             cur[0] -= sol
+            cur[5] += sol
 
     def window_stats(self, slot, span):
-        """(unique buyers, buyers, buy_total, top share, creator share, net)."""
+        """(uniq, buyers, buy, top share, creator share, net, sell, vwap)."""
         lo = (slot - span) // 30
         buyers = {}
         buy_total = 0
+        sell_total = 0
         creator_buy = 0
         net = 0
+        vwap_num = 0.0
+        vwap_den = 0
         for b, cur in self.buckets.items():
             if b < lo:
                 continue
             net += cur[0]
             buy_total += cur[2]
+            sell_total += cur[5]
             creator_buy += cur[3]
+            vwap_num += cur[6]
+            vwap_den += cur[7]
             for user, vol in cur[1].items():
                 buyers[user] = buyers.get(user, 0) + vol
         top = max(buyers.values()) if buyers else 0
         return (len(buyers), buyers, buy_total,
                 (top / buy_total if buy_total else 1.0),
-                (creator_buy / buy_total if buy_total else 0.0), net)
+                (creator_buy / buy_total if buy_total else 0.0), net,
+                sell_total,
+                (vwap_num / vwap_den if vwap_den else 0.0))
 
     def trade_count(self, slot, span=600):
         """Trades in the last `span` slots (quota rotation ranking)."""
@@ -178,6 +206,22 @@ class Mint:
             else:
                 break
         return best
+
+    def price_ago(self, slot, ago):
+        target = slot - ago
+        best = None
+        for s, p in self.price_hist:
+            if s <= target:
+                best = p
+            else:
+                break
+        return best
+
+    def trough(self, slot, span):
+        """Lowest sampled price in the last `span` slots (reclaim leg)."""
+        lo = slot - span
+        vals = [p for s, p in self.price_hist if s >= lo]
+        return min(vals) if vals else None
 
 
 class Position:
@@ -464,8 +508,12 @@ class Bot:
             if flattening or m.completed \
                     or (pos.quota_probe and prog >= QUOTA_FLATTEN_PROG):
                 sell_frac, slip = 1.0, 3000   # quota flattens before 97%
-            elif m.real >= 80 * SOL:
-                sell_frac = 1.0
+            elif m.real >= 81 * SOL and not pos.quota_probe:
+                sell_frac = 1.0        # graduation door: full exit at 81
+            elif not pos.quota_probe \
+                    and slot - m.creator_sell_slot <= 3 \
+                    and m.creator_sell_slot >= pos.entry_slot:
+                sell_frac = 1.0        # creator selling into us: out
             elif slot - m.whale_slot <= 3:
                 sell_frac = 1.0
             elif pos.quota_probe and (pnl_pct >= 0.06 or pnl_pct <= -0.06
@@ -473,11 +521,11 @@ class Bot:
                 # quota exit: +6% / -6% / 150 slots; wide slippage so
                 # the tiny exit fills and banks the round trip
                 sell_frac, slip = 1.0, 3000
-            elif pnl_pct <= -0.12:
-                sell_frac = 1.0        # tight main stop
-            elif peak_pct >= 0.50 and pos.peak_price > 0 and \
-                    m.price <= 0.82 * pos.peak_price:
-                sell_frac = 1.0        # -18% trailing after +50%
+            elif pnl_pct <= -0.13:
+                sell_frac = 1.0        # main stop -13%
+            elif peak_pct >= 1.40 and pos.peak_price > 0 and \
+                    m.price <= 0.72 * pos.peak_price:
+                sell_frac = 1.0        # -28% trailing, armed after +140%
             elif pos.peak_real > 0 and m.real < 0.80 * pos.peak_real and held > 20:
                 sell_frac = 1.0
             elif held >= 1400 and peak_pct < 0.25:
@@ -496,13 +544,13 @@ class Bot:
                         sell_frac = 1.0
                 elif m.net_flow(slot, 180) > 0:
                     pos.flip_count = 0
-                if sell_frac is None and m.real >= 74 * SOL and not pos.door_banked:
-                    sell_frac = 0.45
+                if sell_frac is None and m.real >= 76 * SOL and not pos.door_banked:
+                    sell_frac = 0.35   # door bank at 76, full exit at 81
                     pos.door_banked = True
                 if sell_frac is None and not pos.quota_probe:
-                    # bank earlier than v1: +25/+60/+120% sell 15-20%
-                    for level, frac in ((2.80, 0.15), (1.20, 0.15),
-                                        (0.60, 0.20), (0.25, 0.20)):
+                    # bank grid: +70% sell 10%, +160% sell 15%, +320% 25%
+                    for level, frac in ((3.20, 0.25), (1.60, 0.15),
+                                        (0.70, 0.10)):
                         if pnl_pct >= level and level not in pos.banked:
                             pos.banked.add(level)
                             sell_frac = frac
@@ -545,25 +593,27 @@ class Bot:
                 continue               # hard cap on clips per mint
             if self.pending_for(name, "sell"):
                 continue
-            spacing = 4 + (pos.adds % 5)          # 4..8 slots between clips
-            if slot - pos.last_add_slot < spacing:
-                continue
+            if slot - pos.last_add_slot < 10:
+                continue               # earned adds spaced >=7 slots (10 used)
             value = token * m.price
             pnl_pct = value / cost - 1.0 if cost > 0 else 0.0
-            # hammer ONLY into a position already green >= +20% while
-            # buy flow accelerates (last 90 slots beat the prior 90,
-            # both positive); no averaging into flat/red positions
+            # earned adds ONLY into a position already green >= +22%
+            # while buy flow accelerates (last 90 slots beat the prior
+            # 90, both positive); size scales with realized profit
+            # (`earn`), never averaging into flat/red positions
             flow_now = m.net_flow(slot, 90)
             flow_prev = m.net_flow(slot, 90, 90)
-            if pnl_pct < 0.20 or not (flow_now > flow_prev > 0):
+            if pnl_pct < 0.22 or not (flow_now > flow_prev > 0):
                 continue
-            if m.real >= 74 * SOL or slot - m.whale_slot <= 6:
+            if m.real >= 76 * SOL or slot - m.whale_slot <= 6:
                 continue
             if dd > 0.30:
                 continue
-            clip = max(pos.probe_size, int(0.30 * SOL * earn)) * size_scale
-            clip *= 1.0 + min(1.0, pnl_pct)
-            clip = int(min(clip, 0.0088 * m.real,
+            # earned clip: small, scaled by realized profit only, so
+            # 12 adds cannot dwarf the probe before any bank fires
+            clip = int(0.12 * SOL * earn) * size_scale
+            clip *= 1.0 + 0.5 * min(1.0, pnl_pct)
+            clip = int(min(clip, 0.009 * m.real,
                            MINT_EXPOSURE_CAP * eq - value,
                            TOTAL_EXPOSURE_CAP * eq - total_exposure,
                            self.cash * 0.95))
@@ -638,12 +688,16 @@ class Bot:
                 continue
             if slot - m.whale_slot <= 30:
                 continue
-            uniq, buyers, buy_total, top_share, creator_share, _n = \
-                m.window_stats(slot, 600)
+            uniq, _buyers, buy_total, top_share, creator_share, _n, \
+                _sell600, vwap = m.window_stats(slot, 600)
             if buy_total <= 0:
                 continue
-            net180 = m.net_flow(slot, 180)
-            if 18 * SOL <= m.real <= 78 * SOL:
+            # confirmed-momentum reclaim gate (all conditions required):
+            # reserve 14-76 SOL, >=13 unique buyers, top <=23%,
+            # creator <=14%, 180-slot buy/sell flow ratio >=1.5,
+            # price >= 600-slot VWAP, 6-28% pullback from peak that is
+            # reclaiming with a higher high versus 60 slots ago
+            if 14 * SOL <= m.real <= 76 * SOL:
                 exited = self.exited.get(name)
                 retry_ok = True
                 if exited is not None:
@@ -652,26 +706,27 @@ class Bot:
                     retry_ok = slot - exited[0] >= MAIN_REENTRY_COOLDOWN
                     if name in self.rt_done:
                         retry_ok = retry_ok and exited[1] > 0
-                if retry_ok and uniq >= 12 and top_share <= 0.24 \
-                        and creator_share <= 0.18 and net180 > 0:
-                    recycled_vol = sum(
-                        v for u, v in buyers.items()
-                        if len(self.user_mints.get(u, ())) >= 4)
-                    dip = 1.0 - m.price / m.peak_price \
-                        if m.peak_price > 0 else 0.0
-                    absorbed = 0.07 <= dip <= 0.38
-                    r90 = m.reserve_ago(slot, 90)
-                    r180 = m.reserve_ago(slot, 180)
-                    momentum = (r90 is not None and r180 is not None
-                                and m.real > r90 > r180
-                                and m.net_flow(slot, 90)
-                                > m.net_flow(slot, 90, 90) > 0)
-                    if recycled_vol / buy_total <= 0.55 \
-                            and (absorbed or momentum):
-                        score = (net180 / m.real) * 100 + uniq * 0.15 \
-                            + (6.0 if momentum else 0.0) \
-                            + (4.0 if absorbed else 0.0) - top_share * 8.0
-                        main_cands.append((-score, name))
+                _u, _b, buy180, _t, _c, net180, sell180, _v = \
+                    m.window_stats(slot, 180)
+                flow_ratio = buy180 / sell180 if sell180 > 0 else 9.9
+                dip = 1.0 - m.price / m.peak_price \
+                    if m.peak_price > 0 else 0.0
+                trough = m.trough(slot, 300)
+                p60 = m.price_ago(slot, 60)
+                reclaim = (trough is not None and trough > 0
+                           and m.price >= 1.12 * trough
+                           and p60 is not None and p60 > 0
+                           and m.price > 1.04 * p60)
+                if retry_ok and uniq >= 13 and top_share <= 0.23 \
+                        and creator_share <= 0.14 and net180 > 0 \
+                        and _n > 0 \
+                        and flow_ratio >= 1.5 \
+                        and vwap > 0 and m.price >= 1.03 * vwap \
+                        and 0.06 <= dip <= 0.28 and reclaim:
+                    score = (min(flow_ratio, 4.0) * 3.0 + uniq * 0.15
+                             + (m.price / trough - 1.0) * 40.0
+                             - top_share * 8.0 - creator_share * 6.0)
+                    main_cands.append((-score, name))
         main_cands.sort()
         quota_fresh.sort()
         quota_fallback.sort()
@@ -724,15 +779,18 @@ class Bot:
                 # no usable candidate right now: rescan in 30 slots
                 # instead of scanning the whole active set every slot
                 self.next_quota_scan = slot + 30
-        for _neg, name in main_cands:
+        for neg_score, name in main_cands:
             if len(orders) >= MAX_ORDERS or open_count >= MAX_POSITIONS \
                     or main_open >= main_cap:
                 break
             if name in self.account_pos or self.pending_for(name):
                 continue               # rotation took it this scan
             m = self.mints[name]
-            base = (0.35 + 0.45 * min(1.0, m.real / (78 * SOL))) * SOL
-            size = int(min(base * earn * size_scale, 0.0088 * m.real,
+            # probe 0.5-1.4 SOL by signal quality, capped at 0.9% of
+            # reserve (and by the exposure/cash caps below)
+            quality = min(1.0, max(0.0, -neg_score) / 18.0)
+            base = (0.5 + 0.9 * quality) * SOL
+            size = int(min(base * earn * size_scale, 0.009 * m.real,
                            MINT_EXPOSURE_CAP * eq,
                            TOTAL_EXPOSURE_CAP * eq - total_exposure,
                            self.cash * 0.95))
